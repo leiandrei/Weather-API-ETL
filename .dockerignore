@@ -1,0 +1,40 @@
+# Git & Version Control
+.git
+.gitignore
+
+# Python Environments & Bytecode
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment Secrets & Local Configs
+.env
+.env.*
+!.env.example
+
+# IDE & OS Files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Runtime Logs & Local Data Artifacts (Mounted at Runtime via docker-compose.yml)
+logs/
+*.log
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+
+# Documentation & Tests
+README.md
+docs/
+tests/

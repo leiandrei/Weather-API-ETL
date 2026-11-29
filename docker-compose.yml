@@ -1,0 +1,100 @@
+x-airflow-common: &airflow-common
+  build: .
+  env_file:
+    - .env
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres-airflow:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    WAREHOUSE_HOST: postgres-weather
+    WAREHOUSE_PORT: 5432
+    WAREHOUSE_DB: ${WAREHOUSE_DB:?WAREHOUSE_DB is required in .env}
+    WAREHOUSE_USER: ${WAREHOUSE_USER:?WAREHOUSE_USER is required in .env}
+    WAREHOUSE_PASSWORD: ${WAREHOUSE_PASSWORD:?WAREHOUSE_PASSWORD is required in .env}
+    WAREHOUSE_TABLE: ${WAREHOUSE_TABLE:?WAREHOUSE_TABLE is required in .env}
+    API_KEY: ${API_KEY:?API_KEY is required in .env}
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./src:/opt/airflow/src
+    - ./sql:/opt/airflow/sql
+    - ./data:/opt/airflow/data
+    - ./logs:/opt/airflow/logs
+  depends_on:
+    postgres-airflow:
+      condition: service_healthy
+    postgres-weather:
+      condition: service_healthy
+
+services:
+  postgres-airflow:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  postgres-weather:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${WAREHOUSE_USER:?WAREHOUSE_USER is required in .env}
+      POSTGRES_PASSWORD: ${WAREHOUSE_PASSWORD:?WAREHOUSE_PASSWORD is required in .env}
+      POSTGRES_DB: ${WAREHOUSE_DB:?WAREHOUSE_DB is required in .env}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_weather_data:/var/lib/postgresql/data
+      - ./sql/weather.sql:/docker-entrypoint-initdb.d/weather.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${WAREHOUSE_USER} -d ${WAREHOUSE_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate &&
+        airflow users create \
+          --username "${_AIRFLOW_WWW_USER_USERNAME:?_AIRFLOW_WWW_USER_USERNAME is required in .env}" \
+          --firstname Lei \
+          --lastname Admin \
+          --role Admin \
+          --email admin@example.com \
+          --password "${_AIRFLOW_WWW_USER_PASSWORD:?_AIRFLOW_WWW_USER_PASSWORD is required in .env}"
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  postgres_airflow_data:
+  postgres_weather_data:
