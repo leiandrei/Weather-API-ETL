@@ -1,42 +1,124 @@
 from datetime import datetime, timedelta
+import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Dict
-import pandas as pd
 from airflow import DAG
+from airflow.datasets import Dataset
 from airflow.operators.python import PythonOperator
+from dotenv import load_dotenv
+import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+load_dotenv(PROJECT_ROOT / ".env")
 
 from src.extract import API_KEY, BASE_URL, CITIES, Credentials, extract_cities
 from src.load import DatabaseConfig, load_to_csv, load_to_postgres
 from src.transform import transform_weather_data
 from src.utils.logger import logger
 
+DB_CONNECTION_STRING = os.getenv("DB_CONNECTION_STRING")
+if not DB_CONNECTION_STRING:
+    raise ValueError("DB_CONNECTION_STRING is missing from environment variables.")
+
+WEATHER_STAGING_DATASET = Dataset(DB_CONNECTION_STRING)
+ALLOW_CACHE_FALLBACK = os.getenv("ALLOW_CACHE_FALLBACK", "true").lower() == "true"
+
 DEFAULT_ARGS: Dict[str, Any] = {
     "owner": "lei",
     "depends_on_past": False,
-    "retries": 2,
-    "retry_delay": timedelta(minutes=2),
+    "retries": 1,
+    "retry_delay": timedelta(seconds=10),
+    "execution_timeout": timedelta(minutes=2),
 }
 
 
-def extract_weather_data() -> str:
+def _try_last_known_good_snapshot(raw_path: Path, expected_cities: set[str]) -> bool:
+    if not ALLOW_CACHE_FALLBACK or not raw_path.exists():
+        return False
+
+    snapshot_df = pd.read_csv(raw_path)
+    if snapshot_df.empty or "city" not in snapshot_df.columns:
+        return False
+
+    snapshot_cities = set(snapshot_df["city"].dropna().unique())
+    return expected_cities == snapshot_cities
+
+
+def extract_weather_data(**context: Any) -> str:
     if not API_KEY:
         raise ValueError("API_KEY is missing from environment variables.")
 
-    config = Credentials(
-        key=API_KEY,
-        url=BASE_URL,
-        cities=CITIES,
+    raw_dir = PROJECT_ROOT / "data" / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = raw_dir / "raw_weather.csv"
+
+    run_id = str(context.get("run_id") or "manual_run")
+    safe_run_id = re.sub(r"[^a-zA-Z0-9_-]", "_", run_id)
+    checkpoint_path = raw_dir / f".checkpoint_{safe_run_id}.csv"
+
+    cached_df = pd.DataFrame()
+    if checkpoint_path.exists():
+        cached_df = pd.read_csv(checkpoint_path)
+        logger.info(
+            f"Resuming from checkpoint with {cached_df['city'].nunique()} cities already fetched."
+        )
+
+    fetched_city_names = (
+        set(cached_df["city"].dropna().unique()) if not cached_df.empty else set()
+    )
+    remaining_cities = [city for city in CITIES if city[0] not in fetched_city_names]
+
+    new_df = pd.DataFrame()
+    if remaining_cities:
+        config = Credentials(
+            key=API_KEY,
+            url=BASE_URL,
+            cities=remaining_cities,
+        )
+        new_df = extract_cities(config)
+
+    expected_cities = {city[0] for city in CITIES}
+    frames = [df for df in (cached_df, new_df) if not df.empty]
+
+    if not frames:
+        if _try_last_known_good_snapshot(raw_path, expected_cities):
+            logger.warning(
+                f"Live API unreachable; falling back to last-known-good snapshot: {raw_path}"
+            )
+            return str(raw_path)
+        raise ValueError("Extraction failed: No weather records retrieved from API.")
+
+    combined_df = pd.concat(frames, ignore_index=True).drop_duplicates(
+        subset=["city", "forecast_time"], keep="last"
     )
 
-    raw_df = extract_cities(config)
-    raw_path = PROJECT_ROOT / "data" / "raw" / "raw_weather.csv"
+    actual_cities = set(combined_df["city"].dropna().unique())
+    if expected_cities != actual_cities:
+        if _try_last_known_good_snapshot(raw_path, expected_cities):
+            if checkpoint_path.exists():
+                checkpoint_path.unlink()
+            logger.warning(
+                f"Live API incomplete ({len(actual_cities)}/{len(expected_cities)} cities); "
+                f"falling back to last-known-good snapshot: {raw_path}"
+            )
+            return str(raw_path)
 
-    load_to_csv(str(raw_path), raw_df)
+        load_to_csv(str(checkpoint_path), combined_df)
+        missing_cities = sorted(expected_cities - actual_cities)
+        raise ValueError(
+            f"Extraction incomplete: Missing weather records for {missing_cities}. "
+            f"Checkpointed {len(actual_cities)}/{len(expected_cities)} cities."
+        )
+
+    load_to_csv(str(raw_path), combined_df)
+    if checkpoint_path.exists():
+        checkpoint_path.unlink()
+
     logger.info(f"Extract task completed: {raw_path}")
     return str(raw_path)
 
@@ -85,6 +167,8 @@ with DAG(
     schedule="@hourly",
     start_date=datetime(2026, 1, 1),
     catchup=False,
+    max_active_runs=1,
+    dagrun_timeout=timedelta(minutes=5),
     tags=["weather", "etl"],
 ) as dag:
     extract_task = PythonOperator(
@@ -114,6 +198,7 @@ with DAG(
         op_kwargs={
             "processed_path": "{{ ti.xcom_pull(task_ids='transform_weather_data') }}",
         },
+        outlets=[WEATHER_STAGING_DATASET],
     )
 
     extract_task >> validate_task >> transform_task >> load_task

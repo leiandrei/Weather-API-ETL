@@ -14,11 +14,13 @@ x-airflow-common: &airflow-common
     WAREHOUSE_USER: ${WAREHOUSE_USER:?WAREHOUSE_USER is required in .env}
     WAREHOUSE_PASSWORD: ${WAREHOUSE_PASSWORD:?WAREHOUSE_PASSWORD is required in .env}
     WAREHOUSE_TABLE: ${WAREHOUSE_TABLE:?WAREHOUSE_TABLE is required in .env}
+    DB_CONNECTION_STRING: ${DB_CONNECTION_STRING:?DB_CONNECTION_STRING is required in .env}
     API_KEY: ${API_KEY:?API_KEY is required in .env}
   volumes:
     - ./dags:/opt/airflow/dags
     - ./src:/opt/airflow/src
     - ./sql:/opt/airflow/sql
+    - ./tests:/opt/airflow/tests
     - ./data:/opt/airflow/data
     - ./logs:/opt/airflow/logs
   depends_on:
@@ -52,7 +54,8 @@ services:
       - "5433:5432"
     volumes:
       - postgres_weather_data:/var/lib/postgresql/data
-      - ./sql/weather.sql:/docker-entrypoint-initdb.d/weather.sql
+      - ./sql/weather.sql:/docker-entrypoint-initdb.d/01_weather.sql
+      - ./sql/star_schema.sql:/docker-entrypoint-initdb.d/02_star_schema.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${WAREHOUSE_USER} -d ${WAREHOUSE_DB}"]
       interval: 5s
@@ -78,7 +81,7 @@ services:
     <<: *airflow-common
     command: webserver
     ports:
-      - "8080:8080"
+      - "8081:8080"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
       interval: 15s

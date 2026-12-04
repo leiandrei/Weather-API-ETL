@@ -1,10 +1,14 @@
-from dotenv import load_dotenv
-from src.utils.logger import logger
+import concurrent.futures
 from dataclasses import dataclass, field
-from typing import List, Tuple
+import os
+import random
+import time
+from typing import Dict, List, Optional, Tuple, Union
+from dotenv import load_dotenv
 import pandas as pd
 import requests
-import os
+from requests.adapters import HTTPAdapter
+from src.utils.logger import logger
 
 load_dotenv()
 
@@ -29,40 +33,79 @@ CITIES = [
     ("General Santos", 6.1164, 125.1716),
 ]
 
+_DEFAULT_REQUESTS_GET = requests.get
+
 
 @dataclass()
 class Credentials:
     key: str
     url: str
     cities: List[Tuple[str, float, float]] = field(default_factory=list)
-    timeout: int = 10
+    timeout: Union[Tuple[float, float], float] = (3.0, 5.0)
+    max_retries: int = 2
+    retry_delay: float = 0.3
+    max_workers: int = 14
 
 
-def extract_cities(configuration: Credentials) -> pd.DataFrame:
-    logger.info("Extracting cities from OpenWeatherMap API...")
+def _create_pooled_session(pool_size: int) -> requests.Session:
+    session = requests.Session()
+    adapter = HTTPAdapter(
+        pool_connections=pool_size,
+        pool_maxsize=pool_size,
+        max_retries=0,
+    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
-    weather_data = []
 
-    for city, lat, lon in configuration.cities:
-        parameters = {
-            "lat": lat,
-            "lon": lon,
-            "appid": configuration.key,
-            "units": "metric",
-        }
+def _fetch_city_weather(
+    city_info: Tuple[str, float, float],
+    configuration: Credentials,
+    session: Optional[requests.Session] = None,
+) -> List[Dict[str, object]]:
+    city, lat, lon = city_info
+    parameters = {
+        "lat": lat,
+        "lon": lon,
+        "appid": configuration.key,
+        "units": "metric",
+    }
 
+    use_session = session is not None and requests.get is _DEFAULT_REQUESTS_GET
+
+    for attempt in range(configuration.max_retries):
         try:
-            response = requests.get(
-                configuration.url,
-                params=parameters,
-                timeout=configuration.timeout,
-            )
+            if use_session:
+                try:
+                    response = session.get(
+                        configuration.url,
+                        params=parameters,
+                        timeout=configuration.timeout,
+                    )
+                except requests.exceptions.RequestException:
+                    if configuration.url.startswith("https://"):
+                        http_url = configuration.url.replace("https://", "http://", 1)
+                        response = session.get(
+                            http_url,
+                            params=parameters,
+                            timeout=configuration.timeout,
+                        )
+                    else:
+                        raise
+            else:
+                response = requests.get(
+                    configuration.url,
+                    params=parameters,
+                    timeout=configuration.timeout,
+                )
 
             response.raise_for_status()
             data = response.json()
 
+            records: List[Dict[str, object]] = []
             for entry in data["list"]:
-                weather_data.append({
+                records.append({
                     "city": city,
                     "lat": lat,
                     "lon": lon,
@@ -79,15 +122,49 @@ def extract_cities(configuration: Credentials) -> pd.DataFrame:
                 })
 
             logger.info(f"Data pulled successfully from: {city}")
+            return records
 
         except requests.exceptions.RequestException as e:
-            logger.error(f"API request failed for {city}: {e}")
+            if attempt < configuration.max_retries - 1:
+                jitter = random.uniform(0.05, 0.2)
+                wait_seconds = configuration.retry_delay * (1.5 ** attempt) + jitter
+                logger.warning(
+                    f"API request failed for {city} (attempt {attempt + 1}/{configuration.max_retries}): {e}. "
+                    f"Retrying in {wait_seconds:.2f}s..."
+                )
+                time.sleep(wait_seconds)
+            else:
+                logger.error(
+                    f"API request failed for {city} after {configuration.max_retries} attempts: {e}"
+                )
 
         except (KeyError, ValueError, IndexError) as e:
             logger.error(f"Invalid API response for {city}: {e}")
+            break
+
+    return []
+
+
+def extract_cities(configuration: Credentials) -> pd.DataFrame:
+    logger.info("Extracting cities from OpenWeatherMap API...")
+
+    if not configuration.cities:
+        return pd.DataFrame()
+
+    worker_count = min(configuration.max_workers, len(configuration.cities))
+    session = _create_pooled_session(worker_count)
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+            city_batches = executor.map(
+                lambda city_info: _fetch_city_weather(city_info, configuration, session),
+                configuration.cities,
+            )
+            weather_data = [record for batch in city_batches for record in batch]
+    finally:
+        session.close()
 
     logger.info("Loading extracted data into DataFrame")
-
     return pd.DataFrame(weather_data)
 
 
