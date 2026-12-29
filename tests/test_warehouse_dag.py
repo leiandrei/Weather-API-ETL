@@ -36,7 +36,15 @@ def test_warehouse_dag_structure_and_schedule() -> None:
 
     triggered_datasets = dict(dag.timetable.dataset_condition.iter_datasets()).values()
     assert WEATHER_STAGING_DATASET in triggered_datasets
-    assert set(dag.task_ids) == {"extract_staging_weather", "load_to_star_schema"}
+    assert set(dag.task_ids) == {
+        "extract_staging_weather",
+        "load_to_star_schema",
+        "sync_fact_lineage_and_horizon",
+        "dbt_snapshot_forecasts",
+        "dbt_run_marts",
+        "dbt_test_warehouse",
+        "archive_staging_to_parquet",
+    }
 
     extract_task = dag.get_task("extract_staging_weather")
     load_task = dag.get_task("load_to_star_schema")

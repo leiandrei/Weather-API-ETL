@@ -1,0 +1,64 @@
+version: 2
+
+models:
+  - name: stg_weather
+    columns:
+      - name: staging_id
+        tests:
+          - unique
+          - not_null
+      - name: city_name
+        tests:
+          - not_null
+      - name: data_source
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['live_api', 'lkg_snapshot']
+
+  - name: mart_regional_weather_summary
+    columns:
+      - name: city_name
+        tests:
+          - not_null
+      - name: forecast_date
+        tests:
+          - not_null
+      - name: forecast_intervals
+        tests:
+          - not_null
+
+  - name: mart_forecast_drift
+    columns:
+      - name: city_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: source('weather_raw', 'dim_cities')
+                field: city_id
+      - name: time_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: source('weather_raw', 'dim_time')
+                field: time_id
+      - name: revision_number
+        tests:
+          - not_null
+
+snapshots:
+  - name: snap_weather_forecasts
+    columns:
+      - name: dbt_scd_id
+        tests:
+          - unique
+          - not_null
+      - name: city_id
+        tests:
+          - not_null
+      - name: time_id
+        tests:
+          - not_null

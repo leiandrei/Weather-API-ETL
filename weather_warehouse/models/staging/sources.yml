@@ -1,0 +1,11 @@
+version: 2
+
+sources:
+  - name: weather_raw
+    schema: public
+    tables:
+      - name: weather
+      - name: dim_cities
+      - name: dim_time
+      - name: dim_weather_classification
+      - name: fact_weather_forecasts

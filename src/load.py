@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, Optional
 from dotenv import load_dotenv
 import pandas as pd
 import psycopg2
@@ -63,35 +63,111 @@ def load_to_csv(output_path: str, transformed_data: pd.DataFrame) -> None:
 
 
 def load_to_postgres(
-    config: DatabaseConfig,
-    transformed_data: pd.DataFrame,
-    schema_path: Path = SCHEMA_PATH,
-) -> None:
-    if transformed_data.empty:
+    db_config: DatabaseConfig,
+    df: pd.DataFrame,
+    schema_path: Optional[Path] = None,
+) -> int:
+    if df.empty:
         raise ValueError("Cannot load an empty DataFrame to PostgreSQL.")
 
-    ddl_script = schema_path.read_text(encoding="utf-8")
-    columns = list(transformed_data.columns)
-    col_names = ", ".join(columns)
-    insert_query = f"INSERT INTO {config.table_name} ({col_names}) VALUES %s"
-    records = [tuple(row) for row in transformed_data.itertuples(index=False, name=None)]
+    ddl_sql: Optional[str] = None
+    if schema_path is not None:
+        ddl_file = Path(schema_path)
+        if not ddl_file.exists():
+            raise FileNotFoundError(f"Schema DDL file not found: {ddl_file}")
+        ddl_sql = ddl_file.read_text(encoding="utf-8")
+
+    include_lineage = {"data_source", "dag_run_id"}.issubset(df.columns)
+
+    base_columns = [
+        "cities",
+        "latitude",
+        "longitude",
+        "forecast_time",
+        "temperature",
+        "feels_like",
+        "min_temp",
+        "max_temp",
+        "pressure",
+        "humidity",
+        "wind_speed",
+        "sea_level",
+        "ground_level",
+        "island_group",
+        "region",
+        "heat_index_delta",
+        "diurnal_temp_spread",
+        "heat_risk_category",
+        "dew_point_c",
+        "pressure_diff_hpa",
+        "est_elevation_m",
+        "wind_speed_kph",
+        "wind_category",
+    ]
+    columns = base_columns + (["data_source", "dag_run_id"] if include_lineage else [])
+    column_list = ",\n            ".join(columns)
+
+    insert_sql = f"""
+        INSERT INTO {db_config.table_name} (
+            {column_list}
+        )
+        VALUES %s;
+    """
+
+    records: List[Tuple[object, ...]] = []
+    for _, row in df.iterrows():
+        base_values: Tuple[object, ...] = (
+            row["cities"],
+            float(row["latitude"]),
+            float(row["longitude"]),
+            row["forecast_time"],
+            float(row["temperature"]),
+            float(row["feels_like"]),
+            float(row["min_temp"]),
+            float(row["max_temp"]),
+            int(row["pressure"]),
+            int(row["humidity"]),
+            float(row["wind_speed"]),
+            int(row["sea_level"]),
+            int(row["ground_level"]),
+            row["island_group"],
+            row["region"],
+            float(row["heat_index_delta"]),
+            float(row["diurnal_temp_spread"]),
+            row["heat_risk_category"],
+            float(row["dew_point_c"]),
+            int(row["pressure_diff_hpa"]),
+            float(row["est_elevation_m"]),
+            float(row["wind_speed_kph"]),
+            row["wind_category"],
+        )
+        if include_lineage:
+            records.append(
+                base_values + (str(row["data_source"]), str(row["dag_run_id"]))
+            )
+        else:
+            records.append(base_values)
 
     conn = None
     try:
         conn = psycopg2.connect(
-            host=config.host,
-            port=config.port,
-            dbname=config.database,
-            user=config.user,
-            password=config.password,
+            host=db_config.host,
+            port=db_config.port,
+            dbname=db_config.database,
+            user=db_config.user,
+            password=db_config.password,
         )
         with conn:
             with conn.cursor() as cursor:
-                cursor.execute(ddl_script)
-                execute_values(cursor, insert_query, records, page_size=560)
-        logger.info(f"Loaded {len(records)} rows into PostgreSQL table '{config.table_name}'.")
+                if ddl_sql:
+                    cursor.execute(ddl_sql)
+                execute_values(cursor, insert_sql, records)
+        logger.info(
+            f"Loaded {len(records)} records into '{db_config.table_name}'."
+        )
+        return len(records)
     except psycopg2.Error as exc:
-        logger.error(f"PostgreSQL load failed: {exc}")
+        logger.error(f"Database error loading weather data: {exc}")
         raise
     finally:
         if conn is not None:

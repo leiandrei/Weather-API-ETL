@@ -4,17 +4,23 @@ from pathlib import Path
 from typing import Any, Dict
 from airflow import DAG
 from airflow.datasets import Dataset
+from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 from dotenv import load_dotenv
 import pandas as pd
 import psycopg2
 from src.load import DatabaseConfig, load_to_csv, load_to_star_schema
-from src.utils.logger import logger
 from src.utils.alerts import task_failure_callback
+from src.utils.logger import logger
+from src.warehouse_modeling import (
+    archive_staging_to_parquet,
+    sync_fact_lineage_and_horizon,
+)
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 STAGING_SNAPSHOT_PATH = BASE_DIR / "data" / "processed" / "staging_snapshot.csv"
 STAR_SCHEMA_PATH = BASE_DIR / "sql" / "star_schema.sql"
+ARCHIVE_DIR = BASE_DIR / "data" / "archive"
 EXPECTED_BATCH_SIZE = 560
 
 load_dotenv(BASE_DIR / ".env")
@@ -111,6 +117,20 @@ def load_warehouse_task(**context: Any) -> None:
     load_to_star_schema(config, df, star_schema_path=STAR_SCHEMA_PATH)
 
 
+def sync_lineage_task(**context: Any) -> None:
+    config = DatabaseConfig()
+    sync_fact_lineage_and_horizon(db_config=config, dag_run_id=None)
+
+
+def archive_staging_task(**context: Any) -> None:
+    config = DatabaseConfig()
+    archive_staging_to_parquet(
+        db_config=config,
+        archive_dir=ARCHIVE_DIR,
+        retention_days=None,
+    )
+
+
 default_args: Dict[str, Any] = {
     "owner": "leiadmin",
     "depends_on_past": False,
@@ -118,6 +138,7 @@ default_args: Dict[str, Any] = {
     "retry_delay": timedelta(seconds=30),
     "retry_exponential_backoff": True,
     "execution_timeout": timedelta(minutes=3),
+    "on_failure_callback": task_failure_callback,
 }
 
 with DAG(
@@ -131,6 +152,12 @@ with DAG(
     dagrun_timeout=timedelta(minutes=10),
     tags=["warehouse", "star-schema", "postgres"],
 ) as dag:
+    dbt_env = {
+        **os.environ,
+        "WAREHOUSE_HOST": "postgres-weather",
+        "WAREHOUSE_PORT": "5432",
+    }
+
     extract_staging = PythonOperator(
         task_id="extract_staging_weather",
         python_callable=extract_staging_task,
@@ -141,4 +168,52 @@ with DAG(
         python_callable=load_warehouse_task,
     )
 
-    extract_staging >> load_star_schema
+    sync_lineage = PythonOperator(
+        task_id="sync_fact_lineage_and_horizon",
+        python_callable=sync_lineage_task,
+    )
+
+    dbt_snapshot = BashOperator(
+        task_id="dbt_snapshot_forecasts",
+        bash_command=(
+            "/home/airflow/dbt_venv/bin/dbt snapshot "
+            "--project-dir /opt/airflow/weather_warehouse "
+            "--profiles-dir /opt/airflow/weather_warehouse"
+        ),
+        env=dbt_env,
+    )
+
+    dbt_run = BashOperator(
+        task_id="dbt_run_marts",
+        bash_command=(
+            "/home/airflow/dbt_venv/bin/dbt run "
+            "--project-dir /opt/airflow/weather_warehouse "
+            "--profiles-dir /opt/airflow/weather_warehouse"
+        ),
+        env=dbt_env,
+    )
+
+    dbt_test = BashOperator(
+        task_id="dbt_test_warehouse",
+        bash_command=(
+            "/home/airflow/dbt_venv/bin/dbt test "
+            "--project-dir /opt/airflow/weather_warehouse "
+            "--profiles-dir /opt/airflow/weather_warehouse"
+        ),
+        env=dbt_env,
+    )
+
+    archive_staging = PythonOperator(
+        task_id="archive_staging_to_parquet",
+        python_callable=archive_staging_task,
+    )
+
+    (
+        extract_staging
+        >> load_star_schema
+        >> sync_lineage
+        >> dbt_snapshot
+        >> dbt_run
+        >> dbt_test
+        >> archive_staging
+    )

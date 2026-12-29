@@ -23,6 +23,7 @@ x-airflow-common: &airflow-common
     - ./tests:/opt/airflow/tests
     - ./data:/opt/airflow/data
     - ./logs:/opt/airflow/logs
+    - ./weather_warehouse:/opt/airflow/weather_warehouse
   depends_on:
     postgres-airflow:
       condition: service_healthy
@@ -56,6 +57,7 @@ services:
       - postgres_weather_data:/var/lib/postgresql/data
       - ./sql/weather.sql:/docker-entrypoint-initdb.d/01_weather.sql
       - ./sql/star_schema.sql:/docker-entrypoint-initdb.d/02_star_schema.sql
+      - ./sql/03_storage_partitioning.sql:/docker-entrypoint-initdb.d/03_storage_partitioning.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${WAREHOUSE_USER} -d ${WAREHOUSE_DB}"]
       interval: 5s

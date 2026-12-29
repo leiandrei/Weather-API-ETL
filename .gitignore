@@ -7,3 +7,13 @@ logs/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+weather_warehouse/target/
+weather_warehouse/dbt_packages/
+weather_warehouse/logs/
+data/archive/
+
+weather_warehouse/target/
+weather_warehouse/dbt_packages/
+weather_warehouse/logs/
+data/archive/

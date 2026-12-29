@@ -1,0 +1,23 @@
+name: weather_warehouse
+version: 1.0.0
+config-version: 2
+
+profile: weather_warehouse
+
+model-paths: ["models"]
+snapshot-paths: ["snapshots"]
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  weather_warehouse:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
+
+snapshots:
+  weather_warehouse:
+    +target_schema: snapshots
