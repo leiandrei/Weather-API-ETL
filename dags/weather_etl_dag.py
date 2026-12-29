@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, Set
 from airflow import DAG
 from airflow.datasets import Dataset
 from airflow.operators.python import PythonOperator
@@ -19,14 +19,28 @@ load_dotenv(PROJECT_ROOT / ".env")
 from src.extract import API_KEY, BASE_URL, CITIES, Credentials, extract_cities
 from src.load import DatabaseConfig, load_to_csv, load_to_postgres
 from src.transform import transform_weather_data
+from src.utils.alerts import send_alert_notification, task_failure_callback
 from src.utils.logger import logger
 
-DB_CONNECTION_STRING = os.getenv("DB_CONNECTION_STRING")
-if not DB_CONNECTION_STRING:
-    raise ValueError("DB_CONNECTION_STRING is missing from environment variables.")
-
-WEATHER_STAGING_DATASET = Dataset(DB_CONNECTION_STRING)
+WEATHER_STAGING_DATASET = Dataset("postgres://postgres-weather:5432/weather_db/public/weather")
 ALLOW_CACHE_FALLBACK = os.getenv("ALLOW_CACHE_FALLBACK", "true").lower() == "true"
+
+EXPECTED_INTERVALS_PER_CITY = 40
+REQUIRED_RAW_COLUMNS = {
+    "city",
+    "lat",
+    "lon",
+    "forecast_time",
+    "temperature",
+    "feels_like",
+    "temp_min",
+    "temp_max",
+    "pressure",
+    "humidity",
+    "wind_speed",
+    "sea_level",
+    "ground_level",
+}
 
 DEFAULT_ARGS: Dict[str, Any] = {
     "owner": "lei",
@@ -34,10 +48,11 @@ DEFAULT_ARGS: Dict[str, Any] = {
     "retries": 1,
     "retry_delay": timedelta(seconds=10),
     "execution_timeout": timedelta(minutes=2),
+    "on_failure_callback": task_failure_callback,
 }
 
 
-def _try_last_known_good_snapshot(raw_path: Path, expected_cities: set[str]) -> bool:
+def _try_last_known_good_snapshot(raw_path: Path, expected_cities: Set[str]) -> bool:
     if not ALLOW_CACHE_FALLBACK or not raw_path.exists():
         return False
 
@@ -87,8 +102,11 @@ def extract_weather_data(**context: Any) -> str:
 
     if not frames:
         if _try_last_known_good_snapshot(raw_path, expected_cities):
-            logger.warning(
-                f"Live API unreachable; falling back to last-known-good snapshot: {raw_path}"
+            send_alert_notification(
+                title="Weather ETL Using Last-Known-Good Snapshot",
+                message="Live OpenWeatherMap API unreachable; using cached raw_weather.csv.",
+                severity="WARNING",
+                metadata={"run_id": run_id, "snapshot_path": str(raw_path)},
             )
             return str(raw_path)
         raise ValueError("Extraction failed: No weather records retrieved from API.")
@@ -102,9 +120,14 @@ def extract_weather_data(**context: Any) -> str:
         if _try_last_known_good_snapshot(raw_path, expected_cities):
             if checkpoint_path.exists():
                 checkpoint_path.unlink()
-            logger.warning(
-                f"Live API incomplete ({len(actual_cities)}/{len(expected_cities)} cities); "
-                f"falling back to last-known-good snapshot: {raw_path}"
+            send_alert_notification(
+                title="Weather ETL Using Last-Known-Good Snapshot",
+                message=(
+                    f"Live API incomplete ({len(actual_cities)}/{len(expected_cities)} cities); "
+                    "using cached raw_weather.csv."
+                ),
+                severity="WARNING",
+                metadata={"run_id": run_id, "snapshot_path": str(raw_path)},
             )
             return str(raw_path)
 
@@ -128,6 +151,10 @@ def validate_raw_data(raw_path: str) -> str:
     if df.empty:
         raise ValueError("Validation failed: Extracted DataFrame is empty.")
 
+    missing_columns = REQUIRED_RAW_COLUMNS - set(df.columns)
+    if missing_columns:
+        raise ValueError(f"Validation failed: Missing required columns {sorted(missing_columns)}.")
+
     expected_cities = {city[0] for city in CITIES}
     actual_cities = set(df["city"].dropna().unique())
     if expected_cities != actual_cities:
@@ -141,7 +168,25 @@ def validate_raw_data(raw_path: str) -> str:
     if df.isnull().any().any():
         raise ValueError("Validation failed: Missing values detected in extracted data.")
 
-    logger.info("Validation task passed all data quality checks.")
+    expected_rows = len(CITIES) * EXPECTED_INTERVALS_PER_CITY
+    if len(df) != expected_rows:
+        raise ValueError(
+            f"Validation failed: Expected {expected_rows} forecast rows, got {len(df)}."
+        )
+
+    if not df["temperature"].between(-10.0, 55.0).all():
+        raise ValueError("Validation failed: Temperature out of valid bounds [-10, 55] C.")
+
+    if not df["humidity"].between(0, 100).all():
+        raise ValueError("Validation failed: Humidity out of valid bounds [0, 100]%.")
+
+    if not df["pressure"].between(850, 1100).all():
+        raise ValueError("Validation failed: Pressure out of valid bounds [850, 1100] hPa.")
+
+    if (df["wind_speed"] < 0).any():
+        raise ValueError("Validation failed: Negative wind_speed detected.")
+
+    logger.info(f"Validation task passed all data quality checks ({len(df)} rows).")
     return raw_path
 
 

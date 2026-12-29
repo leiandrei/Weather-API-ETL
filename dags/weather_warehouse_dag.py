@@ -10,6 +10,7 @@ import pandas as pd
 import psycopg2
 from src.load import DatabaseConfig, load_to_csv, load_to_star_schema
 from src.utils.logger import logger
+from src.utils.alerts import task_failure_callback
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 STAGING_SNAPSHOT_PATH = BASE_DIR / "data" / "processed" / "staging_snapshot.csv"
@@ -22,7 +23,16 @@ DB_CONNECTION_STRING = os.getenv("DB_CONNECTION_STRING")
 if not DB_CONNECTION_STRING:
     raise ValueError("DB_CONNECTION_STRING is missing from environment variables.")
 
-WEATHER_STAGING_DATASET = Dataset(DB_CONNECTION_STRING)
+WEATHER_STAGING_DATASET = Dataset("postgres://postgres-weather:5432/weather_db/public/weather")
+
+DEFAULT_ARGS: Dict[str, Any] = {
+    "owner": "lei",
+    "depends_on_past": False,
+    "retries": 1,
+    "retry_delay": timedelta(seconds=10),
+    "execution_timeout": timedelta(minutes=2),
+    "on_failure_callback": task_failure_callback,
+}
 
 STAGING_COLUMNS = [
     "cities", "latitude", "longitude", "forecast_time",

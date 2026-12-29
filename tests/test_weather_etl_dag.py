@@ -18,12 +18,15 @@ from src.transform import transform_weather_data
 
 
 def _build_full_14_city_df() -> pd.DataFrame:
+    timestamps = pd.date_range("2026-11-29 12:00:00", periods=40, freq="3h").strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
     rows = [
         {
             "city": city_name,
             "lat": lat,
             "lon": lon,
-            "forecast_time": "2026-11-29 12:00:00",
+            "forecast_time": ts,
             "temperature": 30.0,
             "feels_like": 33.5,
             "temp_min": 28.0,
@@ -35,6 +38,7 @@ def _build_full_14_city_df() -> pd.DataFrame:
             "ground_level": 1008,
         }
         for city_name, lat, lon in CITIES
+        for ts in timestamps
     ]
     return pd.DataFrame(rows)
 
@@ -83,6 +87,7 @@ def test_extract_weather_data_success(
     saved_path, saved_df = mock_load_csv.call_args[0]
     assert saved_path == result_path
     pd.testing.assert_frame_equal(saved_df, full_df)
+
 
 @patch("dags.weather_etl_dag.API_KEY", "")
 def test_extract_weather_data_raises_when_api_key_missing() -> None:
@@ -137,6 +142,26 @@ def test_validate_raw_data_raises_on_null_values(tmp_path: Path) -> None:
     valid_df.to_csv(raw_file, index=False)
 
     with pytest.raises(ValueError, match="Missing values detected"):
+        validate_raw_data(str(raw_file))
+
+
+def test_validate_raw_data_raises_on_out_of_bounds_temperature(tmp_path: Path) -> None:
+    valid_df = _build_full_14_city_df()
+    valid_df.loc[0, "temperature"] = 99.5
+    raw_file = tmp_path / "bad_temp.csv"
+    valid_df.to_csv(raw_file, index=False)
+
+    with pytest.raises(ValueError, match="Temperature out of valid bounds"):
+        validate_raw_data(str(raw_file))
+
+
+def test_validate_raw_data_raises_on_out_of_bounds_humidity(tmp_path: Path) -> None:
+    valid_df = _build_full_14_city_df()
+    valid_df.loc[0, "humidity"] = 140
+    raw_file = tmp_path / "bad_humidity.csv"
+    valid_df.to_csv(raw_file, index=False)
+
+    with pytest.raises(ValueError, match="Humidity out of valid bounds"):
         validate_raw_data(str(raw_file))
 
 
