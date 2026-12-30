@@ -21,6 +21,7 @@ from src.load import DatabaseConfig, load_to_csv, load_to_postgres
 from src.transform import transform_weather_data
 from src.utils.alerts import send_alert_notification, task_failure_callback
 from src.utils.logger import logger
+from src.warehouse_modeling import attach_lineage_metadata
 
 WEATHER_STAGING_DATASET = Dataset("postgres://postgres-weather:5432/weather_db/public/weather")
 ALLOW_CACHE_FALLBACK = os.getenv("ALLOW_CACHE_FALLBACK", "true").lower() == "true"
@@ -72,6 +73,7 @@ def extract_weather_data(**context: Any) -> str:
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_path = raw_dir / "raw_weather.csv"
 
+    ti = context.get("ti")
     run_id = str(context.get("run_id") or "manual_run")
     safe_run_id = re.sub(r"[^a-zA-Z0-9_-]", "_", run_id)
     checkpoint_path = raw_dir / f".checkpoint_{safe_run_id}.csv"
@@ -102,6 +104,8 @@ def extract_weather_data(**context: Any) -> str:
 
     if not frames:
         if _try_last_known_good_snapshot(raw_path, expected_cities):
+            if ti is not None:
+                ti.xcom_push(key="data_source", value="lkg_snapshot")
             send_alert_notification(
                 title="Weather ETL Using Last-Known-Good Snapshot",
                 message="Live OpenWeatherMap API unreachable; using cached raw_weather.csv.",
@@ -120,6 +124,8 @@ def extract_weather_data(**context: Any) -> str:
         if _try_last_known_good_snapshot(raw_path, expected_cities):
             if checkpoint_path.exists():
                 checkpoint_path.unlink()
+            if ti is not None:
+                ti.xcom_push(key="data_source", value="lkg_snapshot")
             send_alert_notification(
                 title="Weather ETL Using Last-Known-Good Snapshot",
                 message=(
@@ -141,6 +147,9 @@ def extract_weather_data(**context: Any) -> str:
     load_to_csv(str(raw_path), combined_df)
     if checkpoint_path.exists():
         checkpoint_path.unlink()
+
+    if ti is not None:
+        ti.xcom_push(key="data_source", value="live_api")
 
     logger.info(f"Extract task completed: {raw_path}")
     return str(raw_path)
@@ -199,11 +208,26 @@ def transform_data(validated_path: str) -> str:
     return str(processed_path)
 
 
-def load_data(processed_path: str) -> None:
+def load_data(processed_path: str, **context: Any) -> None:
     processed_df = pd.read_csv(processed_path)
+    ti = context.get("ti")
+    data_source = (
+        ti.xcom_pull(task_ids="extract_weather_data", key="data_source")
+        if ti is not None
+        else None
+    ) or "live_api"
+    dag_run_id = str(context.get("run_id") or "manual_run")
+
+    enriched_df = attach_lineage_metadata(
+        processed_df,
+        data_source=str(data_source),
+        dag_run_id=dag_run_id,
+    )
     db_config = DatabaseConfig()
-    load_to_postgres(db_config, processed_df)
-    logger.info("Load task completed successfully.")
+    load_to_postgres(db_config, enriched_df)
+    logger.info(
+        f"Load task completed successfully (source={data_source}, run_id={dag_run_id})."
+    )
 
 
 with DAG(

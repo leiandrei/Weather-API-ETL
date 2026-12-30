@@ -275,6 +275,8 @@ def load_to_star_schema(
     transformed_data: pd.DataFrame,
     star_schema_path: Path = STAR_SCHEMA_PATH,
 ) -> None:
+    if {"cities", "forecast_time"}.issubset(transformed_data.columns):
+        transformed_data = transformed_data.drop_duplicates(subset=["cities", "forecast_time"], keep="last").reset_index(drop=True)
     if transformed_data.empty:
         raise ValueError("Cannot load an empty DataFrame to the star schema.")
 
